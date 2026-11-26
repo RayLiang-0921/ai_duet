@@ -8,7 +8,7 @@
 - 只有鼓手打鼓，也沒有人聲。MRT2 的提示詞都加了 instrumental，「不要鼓」的強度調到 8。另外有監聽程式：演奏中輪流聽每個 AI 樂器，聽起來像鼓聲或人聲就馬上關掉，下一段換別的樂器。
 - 風格：
   - 內建 neo soul 和 memphis rap（一律小調、較暗）。
-  - 開始演奏前，可以在畫面上打字新增風格，例如 rainy night lo-fi。系統會自動用描述上比較像的那種風格的鼓組和樂器。
+  - 開始演奏前，可以在畫面上打字新增風格，例如 rainy night lo-fi，再從選樂器畫面選每個位置的樂器（預設是描述上比較像的那種風格的樂器）。鼓組和調式跟那種風格一樣。內建風格的樂器由我們設定。
   - 切換風格前的最後一小節，提示詞會逐拍混合過去。
   - 每段（4 小節）樂器會隨機退出或加入，鼓在每段結尾有過門。
 
@@ -65,7 +65,7 @@ Windows                                   WSL2 (Ubuntu)
 | `band/links.py` | 視覺連線（選單、按鍵送回的指令）、觀眾音符、Windows 端 MIDI 橋接與鋼琴聲 |
 | `groove_server.py` | 鼓手的人味：收鼓機的 2 小節 pattern，用 GrooVAE 回傳演奏（獨立程序、自己的環境） |
 | `vj_tk.py` | 視覺（Windows 端，tkinter + OpenGL）；`--demo` 可以不接樂團單獨測試 |
-| `custom_styles.txt` | 自訂風格：一行一個「風格描述 \| 根據的風格」，開機就準備好、選單裡選得到；開始演奏前打的風格會自動加進來 |
+| `custom_styles.txt` | 自訂風格：一行一個「風格描述 \| 根據的風格 \| 選的樂器」，開機就準備好、選單裡選得到；開始演奏前打的風格會自動加進來 |
 | `samples/<鼓組>/` | 鼓組取樣，不包含在 repo 裡（見下方「鼓組」和 `samples/README.md`） |
 | `test_mrt2.py` | 共用工具（時間計算、MIDI 接收、模型載入）；也可以單獨跑一個樂手 |
 | `tools/audition.py` | 試音：候選樂器在兩種風格各生成 20 秒，量走音、跟拍、鼓聲、人聲、低頻、音量 |
@@ -141,6 +141,8 @@ python -m venv venv
 
 每種風格可以用哪些鼓組，寫在 `band/settings.py` 的 `STYLES[...]["kits"]`；沒有的資料夾會自動跳過。某種風格一個鼓組都沒有時，鼓會安靜，其他樂器照常演奏。
 
+自訂風格裡有 rock、punk、grunge、metal、搖滾、龐克這類字時，改用 `samples/Punk Rock Kit/`，樂器用 neo soul 的（電吉他、電貝斯，不用 808）。字和鼓組寫在 `band/settings.py` 的 `GENRE_KITS`，可以再加其他曲風。
+
 ## 執行與演奏
 
 1. 接上 MIDI 鍵盤，雙擊 `run_band.bat`。
@@ -170,8 +172,9 @@ python -m venv venv
    - 英文效果最好。
    - 會帶出鼓聲或人聲的字（rap、trap、drums、cinematic、song、vocal、choir…）會自動拿掉。
    - 約 7 秒準備好，會當作起始風格。
-   - 系統自動選比較像的 neo soul 或 memphis rap，決定鼓組、調式和樂器。
-   - 會記進 `custom_styles.txt`，下次開機選單裡就有。
+   - 系統自動選比較像的 neo soul 或 memphis rap，決定鼓組和調式；rock、punk 這類曲風用搖滾鼓組（見上方「鼓組」）。
+   - 接著出現選樂器畫面：和弦、節奏、貝斯、鋪底、主旋律各一個下拉選單，預設是那種風格的第一個樂器（memphis 的貝斯是 808）。選項是那種風格的樂器池加上整晚試音通過的樂器。按「開始」（或 Enter）送出，「用預設」全部改回預設。
+   - 會連同選的樂器記進 `custom_styles.txt`，下次開機選單裡就有。再打一次同樣的風格可以重選樂器。
 
    結束時，終端機會印出每幀生成時間和斷音次數；在終端機按 Enter 也能結束。已經有一個樂團在跑時再開一個，會提示先結束舊的。
 
@@ -181,6 +184,8 @@ python -m venv venv
   - `BPM`
   - `STYLES`：風格描述、強制調式、hi-hat 密度、鼓組、808
   - `INSTRUMENTS`：各位置的樂器池和音量
+  - `CHOICES`：新增風格時多出來可以選的樂器（整晚試音通過的）
+  - `PIANO_VOLUME` / `PIANO_VELOCITY`：觀眾鋼琴聲的音量
   - `GAINS` / `PAN`
   - `DROP_P` / `REJOIN_P`
   - `NEXT_CHORD`

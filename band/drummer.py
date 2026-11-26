@@ -13,7 +13,7 @@ import soundfile as sf
 from scipy.signal import resample_poly
 
 import test_mrt2 as tm
-from band.settings import BPM, DRUM_LAG, GROOVE_TCP, KIT_SEGMENTS, ROOT, SAMPLES, STYLES
+from band.settings import BPM, DRUM_LAG, GENRE_KITS, GROOVE_TCP, KIT_SEGMENTS, ROOT, SAMPLES, STYLES
 
 
 def load_sample(path: str, max_s: float = 1.5) -> np.ndarray:
@@ -44,10 +44,11 @@ def tuned_808(path: str) -> dict:
 
 KIT_ROLES = {  # 鼓組資料夾裡，路徑（不分大小寫）含這些字的 wav 當作這個角色；依序試，前面的找不到才用後面的
     "kick": [("kick",)], "snare": [("snare",), ("clap",)], "hihat": [("hi hat", "hihat", "hi-hat", "closed hat")],
-    "openhat": [("open hat",)], "rim": [("rim",), ("perc", "stick", "snap", "clap")], "808": [("808",)],
-}
-KIT_SKIP = ("loop", "fill", "transition", "fx", "vox", "sample", "scratch", "vinyl", "extra", "texture", "reverse")
-KIT_MAX_S = {"kick": 1.5, "snare": 1.0, "hihat": 0.4, "openhat": 2.0, "rim": 0.8, "808": 10.0}  # 比這長的多半是 roll 或 loop，不挑
+    "openhat": [("open hat",)], "rim": [("rim",), ("perc", "stick", "snap", "clap")], "tom": [("tom",)], "808": [("808",)],
+}  # tom 找不到時用 rim 的（過門裡的 tom）
+KIT_SKIP = ("loop", "fill", "transition", "fx", "vox", "sample", "scratch", "vinyl", "extra", "texture", "reverse",
+            "verb", "room", "/oh")  # 後三個：分軌錄音的殘響、房間、頂麥，單獨聽太空太薄
+KIT_MAX_S = {"kick": 1.5, "snare": 1.0, "hihat": 0.4, "openhat": 2.0, "rim": 0.8, "tom": 1.5, "808": 10.0}  # 比這長的多半是 roll 或 loop，不挑
 
 
 @functools.lru_cache(maxsize=None)
@@ -73,6 +74,7 @@ def kit_candidates(name: str) -> dict:
                 break
         else:
             out[role] = []
+    out["tom"] = out["tom"] or out["rim"]
     return out
 
 
@@ -100,7 +102,8 @@ class Drummer:
 
     def __init__(self, seed: int) -> None:
         self.rng, self.kicks = random.Random(seed), {0, 6, 10}
-        names = {k for st in STYLES.values() for k in st["kits"] if os.path.isdir(os.path.join(ROOT, "samples", k))}  # 沒有的資料夾跳過
+        names = {k for st in list(STYLES.values()) + GENRE_KITS for k in st["kits"]
+                 if os.path.isdir(os.path.join(ROOT, "samples", k))}  # 自訂風格的鼓組也先載（沒有的資料夾跳過）
         self.kits = {k: load_kit(k, self.rng) for k in sorted(names)}  # 每個鼓組先載一套，換組時不用等
         self.kit, self.kit_style, self.last808 = None, None, None  # 正在用的鼓組；last808 = 鼓組沒有 808 時沿用上一個
         self.played, self.net, self.io = {}, threading.Lock(), None  # played[段] = [(秒, 音高, 力度)]；一次只送一個請求

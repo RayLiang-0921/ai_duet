@@ -26,9 +26,10 @@ samples/
 | hihat | hi hat、hihat、hi-hat、closed hat |
 | openhat | open hat |
 | rim | rim（沒有就用 perc、stick、snap、clap） |
+| tom（過門） | tom（沒有就用 rim 的） |
 | 808 | 808 |
 
-- 資料夾名稱有 loop、fill、fx、vox 這類字的會跳過。
+- 資料夾名稱有 loop、fill、fx、vox 這類字的會跳過；分軌錄音的 verb、room、OH（殘響、房間、頂麥）也跳過。
 - 太長的檔案（多半是 roll 或 loop）也會跳過。
 - 規則在 `band/drummer.py` 的 `KIT_ROLES`、`KIT_SKIP`、`KIT_MAX_S`。
 

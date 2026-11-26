@@ -1,5 +1,6 @@
 """主流程：載入模型 → 等觀眾彈和弦 → 生成執行緒（和弦進行、風格、編制、樂器、鼓）＋ 播放執行緒 → 結束統計。"""
 import collections
+import json
 import os
 import queue
 import random
@@ -20,16 +21,36 @@ from band.harmony import agent_conditioning, detect_chord
 from band.links import Human, VisualLink, start_windows
 from band.mixer import levels, limit, pan_gains
 from band.mrt2 import BatchedMRT2, StyleBank
-from band.settings import (AGENTS, BLENDS, BPM, CHORD_SETTLE, DROP_P, DRUM_WORDS, FRAMES_PER_CALL, GAINS, GROOVE_PYTHON,
-                           INSTRUMENTS, LEAK_LIMIT, LEVEL, MASTER, NEXT_CHORD, PAN, PHRASE_BARS, QUEUE_FRAMES, REJOIN_P, ROOT, STYLES,
+from band.settings import (AGENTS, BLENDS, BPM, CHOICES, CHORD_SETTLE, DROP_P, DRUM_WORDS, FRAMES_PER_CALL, GAINS, GENRE_KITS, GROOVE_PYTHON,
+                           INSTRUMENT_TYPES, INSTRUMENTS, LEAK_LIMIT, LEVEL, MASTER, NEXT_CHORD, PAN, PHRASE_BARS, QUEUE_FRAMES, REJOIN_P, ROOT, STYLES,
                            TEMPERATURE, VISUAL_TCP, VOICE_WORDS)
 
-CUSTOM_STYLES = os.path.join(ROOT, "custom_styles.txt")  # 自訂風格清單：一行一個「風格描述 | 根據的風格」
+CUSTOM_STYLES = os.path.join(ROOT, "custom_styles.txt")  # 自訂風格清單：一行一個「風格描述 | 根據的風格 | 選的樂器」
+SLOT_NAMES = {"keys": "和弦", "rhythm": "節奏", "bass": "貝斯", "pad": "鋪底", "lead": "主旋律"}
 
 
 def pool(slot: str, style: str) -> list:
-    """這個位置在這種風格可以用的樂器 [(名稱, 提示詞, 音量)]；打字新增的風格用它所根據的風格的樂器。"""
-    return INSTRUMENTS[slot][STYLES[style].get("base", style)]
+    """這個位置在這種風格可以用的樂器 [(名稱, 提示詞, 音量)]。觀眾新增風格時選了樂器，就只用那一個；
+    沒選的（原本的風格、custom_styles.txt 裡沒寫樂器的）用它所根據的風格的樂器池。"""
+    picked = STYLES[style].get("picks", {}).get(slot)
+    return [picked] if picked else INSTRUMENTS[slot][STYLES[style].get("base", style)]
+
+
+def choices(slot: str, base: str) -> list:
+    """新增風格時這個位置可以選的樂器：根據的風格的樂器池＋整晚試音通過的（settings.py 的 CHOICES）。"""
+    return INSTRUMENTS[slot][base] + CHOICES[slot][base]
+
+
+def read_picks(field: str, base: str) -> dict:
+    """custom_styles.txt 第三欄「keys=鋼琴; lead=小號」→ {位置: 樂器名稱}；不認得的位置或樂器略過。"""
+    picks = {}
+    for item in field.split(";"):
+        slot, _, name = (x.strip() for x in item.partition("="))
+        if slot in CHOICES and (any(i[0] == name for i in choices(slot, base)) or (slot == "bass" and name == "808")):
+            picks[slot] = name
+        elif item.strip():
+            print(f"⚠ custom_styles.txt：不認得「{item.strip()}」，略過", flush=True)
+    return picks
 
 
 def prompt(slot: str, style: str, inst: tuple) -> str:
@@ -48,6 +69,12 @@ def clean_style(text: str) -> tuple:
     text = re.sub(r"\s*,[\s,]*", ", ", re.sub(r"\s+", " ", text)).strip(" ,")
     text = re.sub(r"(\s+(with|and|of|plus|featuring))+$", "", text, flags=re.I)  # 拿掉字之後尾巴剩下的連接詞
     return text, removed
+
+
+def genre(text: str) -> "dict | None":
+    """觀眾打的風格符合 settings.py 的 GENRE_KITS 哪一條（例如 rock、punk → 搖滾鼓組）；都不符合就回傳 None。"""
+    low = text.lower()
+    return next((g for g in GENRE_KITS if any(re.search(rf"(?<![a-z]){re.escape(w)}(?![a-z])", low) for w in g["words"])), None)
 
 
 def main() -> None:
@@ -136,52 +163,116 @@ def main() -> None:
     def pick_base(text: str) -> str:
         """觀眾打的風格（還沒拿掉鼓的字，trap、drill 這類字正好說明該用哪種鼓）文字上最像哪種原本的風格；
         自訂風格用那種風格的鼓組、調式和樂器，鼓才會符合曲風。"""
+        if genre(text):
+            return genre(text)["base"]
         roots = [s for s in STYLES if "base" not in STYLES[s]]
         return max(roots, key=lambda b: bank.similarity(text, b) + STYLES[b].get("lean", 0.0))
 
-    def make_style(cleaned: str, base: str) -> str:
-        """新增一個自訂風格：風格描述 = cleaned，沿用 base 風格的鼓、調式和樂器，把每個樂器的 token 準備好。回傳風格名稱。"""
+    def make_style(cleaned: str, base: str, picks: "dict | None" = None) -> str:
+        """新增（或重選樂器）一個自訂風格：風格描述 = cleaned，沿用 base 風格的鼓和調式；picks = {位置: 樂器名稱}
+        是觀眾選的樂器（沒選的位置用 base 的樂器池；貝斯選 808 = 用鼓手的 808），把每個樂器的 token 準備好。回傳風格名稱。"""
         name = cleaned[:40]
-        if name not in STYLES:
-            STYLES[name] = {**STYLES[base], "prompt": cleaned, "base": base}
-            STYLES[name].pop("lean", None)
-            for a in AGENTS:
-                for inst in pool(a, name):
-                    bank.warm(prompt(a, name, inst))
+        if name in STYLES and picks is None:
+            return name
+        st = {**STYLES[base], "prompt": cleaned, "base": base, "picks": {}}
+        st.pop("lean", None)
+        if genre(cleaned):  # rock、punk 這類曲風用自己的鼓組
+            st["kits"] = genre(cleaned)["kits"]
+        for slot, pick in (picks or {}).items():
+            if slot == "bass" and pick == "808":
+                continue
+            st["picks"][slot] = next(i for i in choices(slot, base) if i[0] == pick)
+            if slot == "bass":
+                st["bass808"] = False  # 選了別的貝斯就不用 808
+        STYLES[name] = st
+        for a in AGENTS:
+            for inst in pool(a, name):
+                bank.warm(prompt(a, name, inst))
+        if name not in styles:
             styles.append(name)
             link.send("y|" + "|".join(styles))
         return name
 
+    def current_picks(name: str, base: str) -> dict:
+        """選樂器畫面的預設：已經選過的風格用上次選的；新的用 base 樂器池的第一個（memphis 的貝斯是 808）。"""
+        st = STYLES.get(name, {})
+        out = {}
+        for a in AGENTS:
+            if a == "bass" and STYLES[base].get("bass808") and st.get("bass808", True):
+                out[a] = "808"
+            else:
+                out[a] = st.get("picks", {}).get(a, INSTRUMENTS[a][base][0])[0]
+        return out
+
+    def save_custom(cleaned: str, base: str, picks: dict) -> None:
+        """把自訂風格寫進 custom_styles.txt（同名的那一行換掉，否則加在最後），下次開機還在。"""
+        line = f"{cleaned} | {base} | " + "; ".join(f"{a}={picks[a]}" for a in AGENTS if a in picks)
+        lines = open(CUSTOM_STYLES, encoding="utf-8").read().splitlines() if os.path.exists(CUSTOM_STYLES) else []
+        for i, old in enumerate(lines):
+            text = old.split("#")[0].partition("|")[0].strip()
+            if text and clean_style(text)[0][:40] == cleaned[:40]:
+                lines[i] = line
+                break
+        else:
+            lines.append(line)
+        with open(CUSTOM_STYLES, "w", encoding="utf-8") as f:
+            f.write("\n".join(lines) + "\n")
+
+    picking = {}  # 等觀眾選樂器的風格：名稱 → (風格描述, 根據的風格)
+
     def add_style(text: str) -> None:
-        """（背景執行緒）開始演奏前觀眾打的風格：拿掉會帶出鼓聲或人聲的字、判斷用哪種風格的鼓、準備好、
-        記進 custom_styles.txt（下次開機還在），當作起始風格。"""
+        """（背景執行緒）開始演奏前觀眾打的風格：拿掉會帶出鼓聲或人聲的字、判斷用哪種風格的鼓，
+        再請視覺畫面讓觀眾選每個位置的樂器（選完送回 s 指令，由 finish_style 接手）。原本的兩種風格由我們設定，直接選它。"""
         cleaned, removed = clean_style(text)
         if removed:
             print(f"✂ 拿掉會帶出鼓聲或人聲的字：{'、'.join(removed)}", flush=True)
         if not cleaned:
             link.send(f"t|沒有可以用的風格描述|{'（拿掉了：' + '、'.join(removed) + '）' if removed else ''}|4")
             return
-        link.send(f"t|{cleaned[:40]}|風格準備中…{'（拿掉了：' + '、'.join(removed) + '）' if removed else ''}|30")
-        known, t = cleaned[:40] in STYLES, time.perf_counter()
-        print(f"✍ 開始準備「{cleaned[:40]}」", flush=True)
-        name = make_style(cleaned, STYLES[cleaned[:40]]["base"] if known else pick_base(text))
-        if not known:
-            print(f"✍ 新風格「{name}」準備好了（{time.perf_counter() - t:.1f} 秒，最像 {STYLES[name]['base']}，用它的鼓和樂器）", flush=True)
-            with open(CUSTOM_STYLES, "a", encoding="utf-8") as f:
-                print(f"{cleaned} | {STYLES[name]['base']}", file=f)
+        name = cleaned[:40]
+        if name in STYLES and "base" not in STYLES[name]:
+            new_styles.put(name)
+            return
+        base = STYLES[name]["base"] if name in STYLES else pick_base(text)
+        picking[name] = (cleaned, base)
+        defaults = current_picks(name, base)
+        slots = [{"slot": a, "label": SLOT_NAMES[a], "default": defaults[a],
+                  "options": (["808"] if a == "bass" and STYLES[base].get("bass808") else []) + [i[0] for i in choices(a, base)]}
+                 for a in AGENTS]
+        print(f"✍ 「{name}」最像 {base}，請在視覺畫面選樂器", flush=True)
+        icons = {n: icon for icon, names in INSTRUMENT_TYPES.items() for n in names}  # 樂器名稱 → 種類符號
+        link.send("o|" + json.dumps({"name": name, "base": base, "slots": slots, "removed": "、".join(removed),
+                                     "icons": {o: icons.get(o, "") for s in slots for o in s["options"]}}, ensure_ascii=False))
+
+    def finish_style(data: dict) -> None:
+        """（背景執行緒）觀眾選好樂器：準備好風格、記進 custom_styles.txt，當作起始風格。"""
+        name = data.get("name")
+        if name not in picking:
+            return
+        cleaned, base = picking.pop(name)
+        sent = data.get("picks", {})
+        ok = lambda a, p: any(i[0] == p for i in choices(a, base)) or (a == "bass" and p == "808" and STYLES[base].get("bass808"))
+        picks = {a: sent[a] if ok(a, sent.get(a)) else d for a, d in current_picks(name, base).items()}  # 不認得的用預設
+        link.send(f"t|{name}|風格準備中…|30")
+        t = time.perf_counter()
+        make_style(cleaned, base, picks)
+        save_custom(cleaned, base, picks)
+        print(f"✍ 風格「{name}」準備好了（{time.perf_counter() - t:.1f} 秒，鼓組 {'、'.join(STYLES[name]['kits'])}）："
+              + "、".join(f"{SLOT_NAMES[a]} {picks[a]}" for a in AGENTS), flush=True)
         new_styles.put(name)
 
     # custom_styles.txt：事先寫好、或之前打過的自訂風格，開機就準備好，選單裡選得到（演出中不用打字）
     for line in open(CUSTOM_STYLES, encoding="utf-8") if os.path.exists(CUSTOM_STYLES) else ():
-        text, _, base = line.split("#")[0].partition("|")
+        text, base, field = (line.split("#")[0].split("|") + ["", ""])[:3]
         cleaned, _ = clean_style(text.strip())
         if cleaned:
-            make_style(cleaned, base.strip() if base.strip() in INSTRUMENTS["keys"] else pick_base(text.strip()))
+            base = base.strip() if base.strip() in INSTRUMENTS["keys"] else pick_base(text.strip())
+            make_style(cleaned, base, read_picks(field, base) or None)
     if len(styles) > 2:
         print(f"自訂風格：{'、'.join(styles[2:])}", flush=True)
 
     def commands() -> list:
-        """視覺視窗送來的指令：q 結束、p 暫停/繼續、m<n> 切靜音、t <文字> 新風格（只有開始演奏前）在這裡處理；
+        """視覺視窗送來的指令：q 結束、p 暫停/繼續、m<n> 切靜音、t <文字> 新風格、s <JSON> 新風格選的樂器（後兩個只有開始演奏前）在這裡處理；
         g <風格>（選單選的風格）回傳那個風格名稱的清單。"""
         out = []
         while not link.commands.empty():
@@ -200,6 +291,13 @@ def main() -> None:
             elif c.startswith("t ") and c[2:].strip():
                 print(f"✍ 觀眾輸入風格：{c[2:].strip()}", flush=True)
                 threading.Thread(target=add_style, args=(c[2:].strip(),), daemon=True).start()
+            elif c.startswith("s ") and playing.is_set():
+                print("✍ 演出中不能新增風格，選的樂器略過", flush=True)
+            elif c.startswith("s "):  # 選樂器畫面選好了：s {"name": 風格, "picks": {位置: 樂器名稱}}
+                try:
+                    threading.Thread(target=finish_style, args=(json.loads(c[2:]),), daemon=True).start()
+                except ValueError:
+                    pass
             elif c.startswith("g ") and c[2:] in STYLES:
                 out.append(c[2:])
         return out
@@ -446,7 +544,13 @@ def main() -> None:
         if p:
             p.terminate()
     for t in threads:  # 等生成結束再離開，否則 JAX 會當掉
-        t.join()
+        t.join(20)
+    if any(t.is_alive() for t in threads):  # 卡住了：印出每個執行緒卡在哪裡，再繼續等
+        import faulthandler
+        print("⚠ 結束時有執行緒 20 秒還沒停，卡住的位置：", flush=True)
+        faulthandler.dump_traceback(file=sys.stdout, all_threads=True)
+        for t in threads:
+            t.join()
     if gen_ms:
         print(f"生成每幀中位數 {np.median(gen_ms):.1f} ms、95% 在 {np.percentile(gen_ms, 95):.1f} ms 內、最慢 {max(gen_ms):.0f} ms"
               f"（預算 40 ms）", flush=True)

@@ -8,7 +8,7 @@ import threading
 import time
 
 import test_mrt2 as tm
-from band.settings import MIDI_PORT, PIANO_PORT, ROOT, VISUAL_TCP
+from band.settings import MIDI_PORT, PIANO_PORT, PIANO_VELOCITY, PIANO_VOLUME, ROOT, VISUAL_TCP
 
 
 class VisualLink:
@@ -115,6 +115,8 @@ def midi_bridge() -> None:
     piano = next((mido.open_output(n) for n in mido.get_output_names() if PIANO_PORT and n.startswith(PIANO_PORT)), None)
     if piano:
         piano.send(mido.Message("program_change", program=0))  # 平台鋼琴
+        piano.send(mido.Message("control_change", control=7, value=PIANO_VOLUME))  # 音量
+        piano.send(mido.Message("control_change", control=11, value=127))  # 表情（有的合成器預設不是最大）
     print(f"[MIDI] 已連接鍵盤：{name}" + (f"，鋼琴聲：{PIANO_PORT}" if piano else ""), flush=True)
     with mido.open_input(name) as port:
         for msg in port:
@@ -122,8 +124,8 @@ def midi_bridge() -> None:
                 continue
             down = int(msg.type == "note_on" and msg.velocity > 0)
             sock.sendall(f"{down} {msg.note}\n".encode())
-            if piano:
-                piano.send(msg)
+            if piano:  # 力度放大：觀眾的鋼琴聲比樂團大聲一點
+                piano.send(msg.copy(velocity=min(127, round(msg.velocity * PIANO_VELOCITY))) if down else msg)
 
 
 def start_windows(script: str, *args: str) -> "subprocess.Popen | None":

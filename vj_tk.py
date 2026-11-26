@@ -6,6 +6,7 @@ run_band.bat 會把 Windows 的 python 設成用內顯（圖形設定的「省�
 單獨測試（不用模型）：venv\\Scripts\\python.exe vj_tk.py --demo
 鍵：點一下畫面（或 M）選風格、Enter 輸入風格（只有開始演奏前）、1–6 靜音、S 光柱名稱、- / = 亮度、P 暫停、Esc 離開全螢幕、F 全螢幕、Q 結束
 """
+import json
 import math
 import queue
 import random
@@ -24,7 +25,7 @@ from pyopengltk import OpenGLFrame
 VISUAL_TCP = ("127.0.0.1", 47601)  # band_mrt2.py 送資料的位置
 RENDER_WIDTH = 1280                # 先畫 720p 再放大到全螢幕（內顯 1080p 只有 26 fps，720p 有 56 fps）
 FONT = r"C:\Windows\Fonts\msjh.ttc"
-BPM = 75
+BPM = 78                           # 和 band/settings.py 一樣
 
 VERT = "#version 120\nattribute vec2 a;\nvoid main(){gl_Position=vec4(a,0.,1.);}"
 FRAG = r"""#version 120
@@ -304,6 +305,7 @@ class Show:
         self.style, self.style_list = "neo soul", list(PRESET_STYLES)  # 目前的風格、選單裡的風格（樂團會送來）
         self.hue = self.hue_next = self.hue_a = 0.0  # 自訂風格的色相（弧度）與強度
         self.custom_objects = None  # 自訂風格的圖案（None = 用原本的）
+        self.on_picker = None  # 樂團請觀眾選樂器時呼叫（main 裡開選樂器畫面）
 
     def onset(self, key: str, v: float, ratio: float, floor: float) -> bool:
         p = self.prev.get(key, 0.0)
@@ -394,6 +396,11 @@ class Show:
         elif line.startswith("c|"):  # 剛切換了風格
             self.set_style(line[2:])
             self.show_text(line[2:], "風格切換", 4)
+        elif line.startswith("o|"):  # 新風格要選樂器：{name, base, slots: [{slot, label, default, options}], removed}
+            data = json.loads(line[2:])
+            self.show_text(data["name"], "選每個位置的樂器")
+            if self.on_picker:
+                self.on_picker(data)
         elif line.startswith("y|"):  # 選單裡的風格
             self.style_list = line[2:].split("|")
         elif line.startswith("t|"):  # 樂團要顯示的文字：t|大字|小字|秒數
@@ -678,6 +685,54 @@ def main() -> None:
         x, y = (e.x_root, e.y_root) if e else (root.winfo_rootx() + root.winfo_width() // 2, root.winfo_rooty() + root.winfo_height() // 3)
         menu.tk_popup(x, y)
 
+    def open_picker(data: dict) -> None:
+        """選樂器畫面（新增風格時）：五個位置各一個下拉選單，預設已經選好；按「開始」（或 Enter）送回樂團。"""
+        bg, card, fg, soft = "#15161E", "#262838", "#F3F1EC", "#C9C6D3"
+        font, small = ("Microsoft JhengHei", 18), ("Microsoft JhengHei", 13)
+        win = tk.Toplevel(root, bg=bg, padx=40, pady=30)
+        win.title("選樂器")
+        win.transient(root)
+        win.attributes("-topmost", True)
+        tk.Label(win, text=f"新風格：{data['name']}", font=("Microsoft JhengHei", 24, "bold"), fg=fg, bg=bg
+                 ).grid(row=0, column=0, columnspan=2, sticky="w")
+        note = f"鼓和調式跟 {data['base']} 一樣；沒改的位置用預設" + (f"（拿掉了：{data['removed']}）" if data.get("removed") else "")
+        tk.Label(win, text=note, font=small, fg=soft, bg=bg).grid(row=1, column=0, columnspan=2, sticky="w", pady=(2, 18))
+        icons = data.get("icons", {})
+        shown = lambda name: f"{icons[name]}  {name}" if icons.get(name) else name  # 名稱旁邊加上樂器種類的符號
+        names = {}  # 顯示的文字 → 樂器名稱（送回樂團用名稱）
+        picks = {}
+        for r, s in enumerate(data["slots"], start=2):
+            tk.Label(win, text=s["label"], font=font, fg=fg, bg=bg).grid(row=r, column=0, sticky="w", padx=(0, 24), pady=5)
+            names.update({shown(o): o for o in s["options"]})
+            var = tk.StringVar(win, shown(s["default"]))
+            menu = tk.OptionMenu(win, var, *map(shown, s["options"]))
+            menu.config(font=font, width=14, anchor="w", bg=card, fg=fg, activebackground="#33364A", activeforeground=fg,
+                        highlightthickness=0, relief="flat", bd=0, padx=12)
+            menu["menu"].config(font=font)
+            menu.grid(row=r, column=1, sticky="we", pady=5)
+            picks[s["slot"]] = (var, shown(s["default"]))
+
+        def send() -> None:
+            show.send("s " + json.dumps({"name": data["name"], "picks": {k: names.get(v.get(), v.get()) for k, (v, _) in picks.items()}},
+                                        ensure_ascii=False))
+            show.show_text(data["name"], "風格準備中…", 30)
+            win.destroy()
+
+        row = tk.Frame(win, bg=bg)
+        row.grid(row=len(picks) + 2, column=0, columnspan=2, sticky="e", pady=(22, 0))
+        tk.Button(row, text="用預設", font=small, bg=card, fg=fg, relief="flat", padx=16, pady=6,
+                  command=lambda: [v.set(d) for v, d in picks.values()]).pack(side="left", padx=(0, 12))
+        tk.Button(row, text="開始", font=(small[0], small[1], "bold"), bg="#F08A4B", fg="#15161E", relief="flat", padx=24, pady=6,
+                  command=send).pack(side="left")
+        win.protocol("WM_DELETE_WINDOW", send)  # 直接關掉 = 用目前選的
+        win.bind("<Return>", lambda e: send())
+        win.update_idletasks()
+        win.geometry(f"+{root.winfo_rootx() + (root.winfo_width() - win.winfo_width()) // 2}"
+                     f"+{root.winfo_rooty() + (root.winfo_height() - win.winfo_height()) // 3}")
+        win.focus_force()
+        win.grab_set()
+
+    show.on_picker = lambda data: root.after(0, open_picker, data)
     root.bind("<Key>", on_key)
     root.bind("<Button-1>", open_menu)
     root.bind("<Motion>", lambda e: show.hint())
