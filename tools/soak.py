@@ -1,12 +1,16 @@
 """
 長時間測試（整晚跑用）：假觀眾一直彈，樂團一直演，看幾個小時後會不會出問題。
-假觀眾：隨機彈和弦或單音、每 1–3 分鐘從選單換風格、偶爾靜音某個樂器、偶爾暫停。
+假觀眾：開始前有時打一個新風格、在選樂器畫面隨機選樂器（NEW_STYLES，搖滾鼓組也會測到）；
+隨機彈和弦或單音、每 1–3 分鐘從選單換風格、偶爾靜音某個樂器、偶爾暫停。
+custom_styles.txt 測試前先備份、結束時還原（打的新風格不會留下來）。
 記錄：生成很慢的批次、監聽抓到的鼓聲 / 人聲（哪個風格的哪個樂器）、錯誤、記憶體，寫進 reports/soak-日期.md。
 樂團當掉就記下錯誤、重開，繼續測。
 用法（WSL GPU 環境、沒有樂團在跑時）：python tools/soak.py 結束時間（例如 07:00）
 """
 import collections
 import datetime
+import json
+import shutil
 import os
 import random
 import re
@@ -17,6 +21,8 @@ import threading
 import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+NEW_STYLES = ["punk rock", "garage rock jam", "90s grunge", "pop punk anthem", "dreamy bedroom pop",
+              "dark minimal techno", "lazy sunday reggae", "neon synthwave night"]  # 開始前打的新風格（techno 會被拿掉）
 SCALES = {"major": [0, 2, 4, 5, 7, 9, 11], "minor": [0, 2, 3, 5, 7, 8, 10]}
 
 
@@ -58,7 +64,7 @@ def play(run: Run, end: float, rng: random.Random, stats: collections.Counter) -
     """假觀眾，直到 end 或樂團結束。"""
     midi, vis = connect(47600), connect(47601)
     vis.settimeout(None)
-    styles = []
+    styles, pickers = [], []
 
     def read_visual() -> None:  # 一定要一直讀，否則樂團送給視覺的資料會塞住
         buf = b""
@@ -73,11 +79,29 @@ def play(run: Run, end: float, rng: random.Random, stats: collections.Counter) -
             for line in buf.split(b"\n")[:-1]:
                 if line.startswith(b"y|"):
                     styles[:] = line[2:].decode().split("|")
+                elif line.startswith(b"o|"):
+                    pickers.append(json.loads(line[2:].decode()))
             buf = buf.split(b"\n")[-1]
     threading.Thread(target=read_visual, daemon=True).start()
     send = lambda s, msg: s.sendall(msg.encode())
     send(midi, "0 0\n")
     time.sleep(1)
+    if rng.random() < 0.6 or not stats:  # 開始前打一個新風格、隨機選樂器（第一次一定打）
+        send(vis, f"t {rng.choice(NEW_STYLES)}\n")
+        t = time.time()
+        while not pickers and time.time() - t < 60:
+            time.sleep(0.2)
+        if pickers:
+            req = pickers[-1]
+            picks = {s["slot"]: rng.choice(s["options"]) for s in req["slots"]}
+            n = len(run.lines)
+            send(vis, "s " + json.dumps({"name": req["name"], "picks": picks}, ensure_ascii=False) + "\n")
+            t = time.time()
+            while not any("準備好了" in l for _, l in run.lines[n:]) and time.time() - t < 120:
+                time.sleep(0.2)
+            stats["新風格"] += 1
+        else:
+            stats["新風格沒出現選樂器"] += 1
     root = rng.randrange(12)
     chord = lambda deg, mode: [48 + root + SCALES[mode][(deg + k) % 7] + 12 * ((deg + k) // 7) for k in (0, 2, 4)]
     notes = chord(0, "major")
@@ -136,7 +160,21 @@ def main() -> None:
     name = os.path.join(ROOT, "reports", f"soak-{datetime.date.today()}")
     log, rng, stats = open(name + ".log", "a", encoding="utf-8"), random.Random(), collections.Counter()
     runs, rss, t_start = [], [], time.time()
+    custom = os.path.join(ROOT, "custom_styles.txt")
+    backup = os.path.join(ROOT, "reports", ".custom_styles.bak")
+    if os.path.exists(custom) and not os.path.exists(backup):  # 上次沒還原成功時，留著那份最早的備份
+        shutil.copy(custom, backup)
     print(f"長時間測試到 {end_dt:%H:%M}", flush=True)
+    try:
+        run_all(end, log, rng, stats, runs, rss)
+    finally:
+        if os.path.exists(backup):
+            shutil.copy(backup, custom)
+            os.remove(backup)
+    report(name, runs, stats, rss, t_start)
+
+
+def run_all(end, log, rng, stats, runs, rss) -> None:
     while time.time() < end - 300:
         run = Run(log)
         runs.append(run)
@@ -144,7 +182,8 @@ def main() -> None:
             run.proc.kill()
             stats["開不起來"] += 1
             continue
-        player = threading.Thread(target=play, args=(run, end, rng, stats), daemon=True)
+        run_end = min(end, time.time() + rng.uniform(45, 75) * 60)  # 每 45–75 分鐘重開一次：也測開機和開始前打新風格
+        player = threading.Thread(target=play, args=(run, run_end, rng, stats), daemon=True)
         player.start()
         while player.is_alive() and run.proc.poll() is None:
             player.join(600)
@@ -160,12 +199,16 @@ def main() -> None:
             run.proc.kill()
         print(f"{datetime.datetime.now():%H:%M} 樂團結束（第 {len(runs)} 次）", flush=True)
 
+
+def report(name, runs, stats, rss, t_start) -> None:
     lines = [l for r in runs for _, l in r.lines]
     slow = [l for l in lines if "生成很慢" in l]
     guard = collections.Counter(re.sub(r"（[\d.]+）.*", "", l.split("🚫 ")[1]) for l in lines if "🚫" in l)
     errors = [l for l in lines if "Error" in l or "Traceback" in l or "⚠ 聲音送不出去" in l]
     drops = [l for l in lines if l.startswith("斷音次數")]
     speed = [l for l in lines if l.startswith("生成每幀")]
+    kits = collections.Counter(l.split("鼓組：")[1] for l in lines if "🥁 鼓組：" in l)
+    made = [l.split("✍ ")[1] for l in lines if "準備好了" in l]
     hours = (time.time() - t_start) / 3600
     md = [f"# 長時間測試 {datetime.date.today()}（{hours:.1f} 小時，樂團開了 {len(runs)} 次）", "",
           "## 假觀眾做了什麼", "", "、".join(f"{k} {v} 次" for k, v in stats.items()) or "（沒有）", "",
@@ -173,6 +216,8 @@ def main() -> None:
           f"- 生成很慢的批次：{len(slow)} 次" + (f"（第一次：{slow[0]}）" if slow else ""),
           f"- 錯誤：{len(errors)} 行" + "".join(f"\n  - `{e}`" for e in errors[:20]),
           f"- 記憶體（MB）：" + ("、".join(f"{datetime.datetime.fromtimestamp(t):%H:%M} {m:.0f}" for t, m in rss) or "沒量到"), "",
+          "## 打的新風格和選的樂器", "", *([f"- {l}" for l in made] or ["（沒有）"]), "",
+          "## 用到的鼓組", "", "、".join(f"{k} {v} 次" for k, v in kits.most_common()) or "（沒有）", "",
           "## 監聽抓到的鼓聲 / 人聲（同一個樂器被抓越多次越該從樂器池拿掉）", "",
           *([f"- {k}：{v} 次" for k, v in guard.most_common()] or ["（沒有）"]), "",
           f"完整紀錄：{os.path.basename(name)}.log"]
