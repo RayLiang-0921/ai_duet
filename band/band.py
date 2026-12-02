@@ -18,15 +18,16 @@ import test_mrt2 as tm
 from band.drummer import Drummer
 from band.guard import Guard
 from band.harmony import agent_conditioning, detect_chord
-from band.links import Human, VisualLink, start_windows
+from band.links import AudioLink, Human, VisualLink, start_windows
 from band.mixer import levels, limit, pan_gains
 from band.mrt2 import BatchedMRT2, StyleBank
-from band.settings import (AGENTS, BLENDS, BPM, CHOICES, CHORD_SETTLE, DROP_P, DRUM_WORDS, FRAMES_PER_CALL, GAINS, GENRE_KITS, GROOVE_PYTHON,
+from band.settings import (AGENTS, AUDIO_AHEAD, AUTO_SWAP, BLENDS, BPM, CHOICES, CHORD_SETTLE, DROP_P, DRUM_WORDS, FRAMES_PER_CALL, GAINS, GENRE_KITS, GROOVE_PYTHON,
                            INSTRUMENT_TYPES, INSTRUMENTS, LEAK_LIMIT, LEVEL, MASTER, NEXT_CHORD, PAN, PHRASE_BARS, QUEUE_FRAMES, REJOIN_P, ROOT, STYLES,
-                           TEMPERATURE, VISUAL_TCP, VOICE_WORDS)
+                           TEMPERATURE, VISUAL_TCP, VOICE_WORDS, WIN_AUDIO_LATENCY)
 
 CUSTOM_STYLES = os.path.join(ROOT, "custom_styles.txt")  # 自訂風格清單：一行一個「風格描述 | 根據的風格 | 選的樂器」
 SLOT_NAMES = {"keys": "和弦", "rhythm": "節奏", "bass": "貝斯", "pad": "鋪底", "lead": "主旋律"}
+NONE = "不要"  # 選樂器畫面的選項：這個位置整首都不出聲
 
 
 def pool(slot: str, style: str) -> list:
@@ -46,7 +47,7 @@ def read_picks(field: str, base: str) -> dict:
     picks = {}
     for item in field.split(";"):
         slot, _, name = (x.strip() for x in item.partition("="))
-        if slot in CHOICES and (any(i[0] == name for i in choices(slot, base)) or (slot == "bass" and name == "808")):
+        if slot in CHOICES and (any(i[0] == name for i in choices(slot, base)) or (slot == "bass" and name == "808") or name == NONE):
             picks[slot] = name
         elif item.strip():
             print(f"⚠ custom_styles.txt：不認得「{item.strip()}」，略過", flush=True)
@@ -95,14 +96,22 @@ def main() -> None:
     stop, paused = threading.Event(), threading.Event()
     link = VisualLink(stop)
     visual = None if "--no-visual" in sys.argv else start_windows("vj_tk.py")  # 視覺先開，載入模型時就看得到
+    audio_link = AudioLink(stop, link.send)
+    win_audio = None if "--wslg-audio" in sys.argv else start_windows("band_mrt2.py", "--audio-player")  # 聲音由 Windows 播放
 
     def progress(step: str) -> None:  # 載入進度：終端機和視覺畫面都顯示
         print(step, flush=True)
         link.send(f"t|樂團準備中…|{step}|600")
 
-    try:  # 先確認聲音送得出去；WSLg 的音效伺服器有時會不見，不先檢查的話會整場沒聲音卻沒有任何提示
-        pasimple.PaSimple(pasimple.PA_STREAM_PLAYBACK, pasimple.PA_SAMPLE_FLOAT32LE, 2, 48000, app_name="ai_duet_check").close()
-    except Exception:
+    def wslg_ok() -> bool:
+        try:
+            pasimple.PaSimple(pasimple.PA_STREAM_PLAYBACK, pasimple.PA_SAMPLE_FLOAT32LE, 2, 48000, app_name="ai_duet_check").close()
+            return True
+        except Exception:
+            return False
+
+    # 只能經 WSLg 播放時，先確認聲音送得出去；WSLg 的音效伺服器有時會不見，不先檢查的話會整場沒聲音卻沒有任何提示
+    if not win_audio and not wslg_ok():
         print("⚠ 沒有聲音輸出：WSL 的音效伺服器（WSLg）沒有回應。請關掉這個視窗，"
               "在 Windows 命令列執行 wsl --shutdown，再重開 run_band.bat", flush=True)
         for _ in range(150):  # 等視覺連上（最多 15 秒）再顯示
@@ -174,11 +183,17 @@ def main() -> None:
         name = cleaned[:40]
         if name in STYLES and picks is None:
             return name
-        st = {**STYLES[base], "prompt": cleaned, "base": base, "picks": {}}
+        st = {**STYLES[base], "prompt": cleaned, "base": base, "picks": {}, "silent": set()}
         st.pop("lean", None)
         if genre(cleaned):  # rock、punk 這類曲風用自己的鼓組
             st["kits"] = genre(cleaned)["kits"]
         for slot, pick in (picks or {}).items():
+            if pick == NONE:  # 不要這個位置：照樣用樂器池的第一個生成（模型要五個位置），只是不出聲
+                st["silent"].add(slot)
+                st["picks"][slot] = INSTRUMENTS[slot][base][0]
+                if slot == "bass":
+                    st["bass808"] = False
+                continue
             if slot == "bass" and pick == "808":
                 continue
             st["picks"][slot] = next(i for i in choices(slot, base) if i[0] == pick)
@@ -198,7 +213,9 @@ def main() -> None:
         st = STYLES.get(name, {})
         out = {}
         for a in AGENTS:
-            if a == "bass" and STYLES[base].get("bass808") and st.get("bass808", True):
+            if a in st.get("silent", ()):
+                out[a] = NONE
+            elif a == "bass" and STYLES[base].get("bass808") and st.get("bass808", True):
                 out[a] = "808"
             else:
                 out[a] = st.get("picks", {}).get(a, INSTRUMENTS[a][base][0])[0]
@@ -237,10 +254,10 @@ def main() -> None:
         picking[name] = (cleaned, base)
         defaults = current_picks(name, base)
         slots = [{"slot": a, "label": SLOT_NAMES[a], "default": defaults[a],
-                  "options": (["808"] if a == "bass" and STYLES[base].get("bass808") else []) + [i[0] for i in choices(a, base)]}
+                  "options": (["808"] if a == "bass" and STYLES[base].get("bass808") else []) + [i[0] for i in choices(a, base)] + [NONE]}
                  for a in AGENTS]
         print(f"✍ 「{name}」最像 {base}，請在視覺畫面選樂器", flush=True)
-        icons = {n: icon for icon, names in INSTRUMENT_TYPES.items() for n in names}  # 樂器名稱 → 種類符號
+        icons = {n: icon for icon, names in INSTRUMENT_TYPES.items() for n in names} | {NONE: "🔇"}  # 樂器名稱 → 種類符號
         link.send("o|" + json.dumps({"name": name, "base": base, "slots": slots, "removed": "、".join(removed),
                                      "icons": {o: icons.get(o, "") for s in slots for o in s["options"]}}, ensure_ascii=False))
 
@@ -251,7 +268,8 @@ def main() -> None:
             return
         cleaned, base = picking.pop(name)
         sent = data.get("picks", {})
-        ok = lambda a, p: any(i[0] == p for i in choices(a, base)) or (a == "bass" and p == "808" and STYLES[base].get("bass808"))
+        ok = lambda a, p: (any(i[0] == p for i in choices(a, base)) or (a == "bass" and p == "808" and STYLES[base].get("bass808"))
+                           or p == NONE)
         picks = {a: sent[a] if ok(a, sent.get(a)) else d for a, d in current_picks(name, base).items()}  # 不認得的用預設
         link.send(f"t|{name}|風格準備中…|30")
         t = time.perf_counter()
@@ -340,6 +358,7 @@ def main() -> None:
         next_lineup, swap = {}, {}  # 切換風格後的樂器；休息中、下一段要換的樂器
         last_tok = {a: bank.get(prompt(a, style, lineup[a])) for a in AGENTS}
         sent_names = None  # 上次送給視覺的樂器名稱
+        leak_at = {}  # 被監聽關掉的位置是第幾幀關的（AUTO_SWAP = False 時，至少休息一整段才回來）
         banned, leaking, fix = set(), set(), {}  # 監聽聽到鼓聲或人聲的 (風格, 樂器) 這場不再用；正在關掉的位置；下一段要換上的樂器
         heard = {a: collections.deque(maxlen=250) for a in AGENTS}  # 每個位置現在的樂器最近 10 秒的聲音（單聲道）
         heard_key, asked, turn = {}, {}, 0  # heard 是哪個 (風格, 樂器) 的；送去監聽的編號 → (位置, (風格, 樂器))；輪到誰
@@ -372,12 +391,16 @@ def main() -> None:
                 a, key = asked.pop(tag)
                 drum_limit = 0.7 if a == "bass" else LEAK_LIMIT  # 貝斯彈短音，本來就有點像打擊，只有很像鼓才算
                 if key == heard_key[a] and (drum > drum_limit or voice > LEAK_LIMIT) and a not in leaking:
-                    banned.add(key)
                     leaking.add(a)
+                    leak_at[a] = frame
+                    what = f"人聲（{voice:.2f}）" if voice > LEAK_LIMIT else f"鼓聲（{drum:.2f}）"
+                    if not AUTO_SWAP:  # 不換樂器：休息到下一段開頭，再用同一個樂器回來
+                        print(f"🚫 {a} 的 {key[1]} 聽起來有{what}，先關掉，下一段開頭再回來", flush=True)
+                        continue
+                    banned.add(key)
                     options = [i for i in pool(a, style) if (style, i[0]) not in banned]
                     if options and not pending:
                         fix[a] = rng.choice(options)
-                    what = f"人聲（{voice:.2f}）" if voice > LEAK_LIMIT else f"鼓聲（{drum:.2f}）"
                     print(f"🚫 {a} 的 {key[1]} 聽起來有{what}，先關掉"
                           f"{'，下一段換 ' + fix[a][0] if a in fix else '；這種風格沒有別的樂器可換，這個位置先休息'}", flush=True)
             if frame % 60 < FRAMES_PER_CALL:
@@ -425,12 +448,18 @@ def main() -> None:
                             print(f"🎷 {a}：{lineup[a][0]} → {inst[0]}", flush=True)
                             lineup[a] = inst
                         swap, fix = {}, {}
+                    if bar % PHRASE_BARS == 0 and not AUTO_SWAP and leaking:  # 被監聽關掉的位置用同一個樂器回來，重新聽 10 秒再判斷
+                        phrase = PHRASE_BARS * 4 * tm.FRAMES_PER_MIN / BPM
+                        for a in [a for a in leaking if frame + k - leak_at.get(a, 0) >= phrase]:
+                            leaking.discard(a)
+                            heard[a].clear()
+                            print(f"↩ {a} 的 {lineup[a][0]} 回來了", flush=True)
                     if bar % PHRASE_BARS == PHRASE_BARS - 1:  # 編制：下一段誰在場，這一小節慢慢淡入淡出過去；至少留 3 個
                         old = target
                         target = {a: float(rng.random() >= (DROP_P if on else 1 - REJOIN_P)) for a, on in target.items()}
                         for a in rng.sample(list(target), 3 - int(sum(target.values()))) if sum(target.values()) < 3 else ():
                             target[a] = 1.0
-                        if not pending:  # 這一段要休息的位置，下一段開頭換樂器（休息時換，聽不到切換）
+                        if not pending and AUTO_SWAP:  # 這一段要休息的位置，下一段開頭換樂器（休息時換，聽不到切換）
                             swap = {a: rng.choice([i for i in usable(a, style) if i != lineup[a]]) for a in AGENTS
                                     if old[a] and not target[a] and a not in fix and len(usable(a, style)) > 1}
                         print("🎚 下一段：" + "、".join(a for a, on in target.items() if on), flush=True)
@@ -446,6 +475,7 @@ def main() -> None:
                 drums.append(drummer.frame(frame + k, style, root_pc))
                 use808 = drums[-1][1] is not None
                 names = [{"drums": "鼓", "bass": "808" if use808 else lineup["bass"][0]}.get(a) or lineup[a][0] for a in GAINS]
+                names = [NONE if a in STYLES[style].get("silent", ()) else n for a, n in zip(GAINS, names)]
                 if names != sent_names:  # 樂器名稱給視覺：靜音提示（i|，GAINS 的順序）和光柱名稱（l|，按 S 顯示）
                     sent_names = names
                     link.send("i|" + "|".join(names))
@@ -463,8 +493,9 @@ def main() -> None:
             level = {a: min(2.0, max(0.5, LEVEL / lineup[a][2])) for a in AGENTS}  # 每種樂器拉到差不多大聲
             listen(audio, use808, frame)
             for k in range(FRAMES_PER_CALL):
-                goal = lambda a: 0.0 if a in muted or a in leaking else (1.0 if sounding else target[a])  # 靜音優先；人類彈琴時全員回來
-                active = {a: g + (goal(a) - g) * (0.25 if a in leaking else 0.04) for a, g in active.items()}  # 約一小節淡入淡出；有鼓聲、人聲的馬上關
+                goal = lambda a: 0.0 if a in muted or a in leaking or a in STYLES[style].get("silent", ()) else (1.0 if sounding else target[a])  # 靜音優先；人類彈琴時全員回來
+                active = {a: g + (goal(a) - g) * (0.25 if a in leaking or a in STYLES[style].get("silent", ()) else 0.04)
+                          for a, g in active.items()}  # 約一小節淡入淡出；有鼓聲、人聲的、選「不要」的馬上關
                 stems = {a: audio[k, i] * active[a] * level[a] for i, a in enumerate(AGENTS)}
                 stems["drums"] = drums[k][0] * active["drums"]
                 if drums[k][1] is not None:
@@ -496,32 +527,49 @@ def main() -> None:
     def play() -> None:
         while not stop.is_set() and not audio_q.full():  # 存滿再開始播
             stop.wait(0.01)
-        # 音效緩衝設為 2 幀；預設值約 1 秒，延遲太大
+        if win_audio and audio_link.connected.wait(10):  # 平常：Windows 端播放
+            try:
+                print("[聲音] 由 Windows 端播放", flush=True)
+                feed(audio_link.write, lambda: AUDIO_AHEAD * 40 + WIN_AUDIO_LATENCY * 1000, "")
+                return
+            except OSError as e:
+                if stop.is_set():
+                    return
+                print(f"⚠ Windows 播放程式斷線（{e}），改經 WSLg 播放；約 25 分鐘後聲音可能卡住，請找時間重開樂團", flush=True)
+        elif not stop.is_set():
+            print("⚠ Windows 播放程式沒有接上，改經 WSLg 播放；約 25 分鐘後聲音可能卡住，請在那之前重開樂團", flush=True)
+        # 退路：經 WSLg 的 PulseAudio。音效緩衝設為 2 幀；預設值約 1 秒，延遲太大
         with pasimple.PaSimple(pasimple.PA_STREAM_PLAYBACK, pasimple.PA_SAMPLE_FLOAT32LE,
                                2, 48000, app_name="ai_duet_band",
                                tlength=tm.FRAME_BYTES * 2, prebuf=tm.FRAME_BYTES * 2,
                                minreq=tm.FRAME_BYTES) as pa:
-            first, silence = True, np.zeros((1920, 2), np.float32)
-            while not stop.is_set():
-                if audio_q.empty():  # 生成跟不上，會斷音
-                    dropouts[0] += 1
-                try:
-                    mix, info = audio_q.get(timeout=0.5)
-                except queue.Empty:
-                    continue
-                if paused.is_set():  # 暫停：樂團在背後照常生成、跟著拍子走，只是不出聲；GPU 不會降頻，繼續時馬上接得上
-                    pa.write(silence.tobytes())
-                    continue
-                pa.write(mix.tobytes())
-                link.send(info)  # 在真正播出時才送，畫面自然跟聲音對齊
-                if first:
-                    first = False
-                    threading.Timer(2.0, report_latency, args=(pa,)).start()
+            def write(data: bytes, info: "str | None") -> None:
+                pa.write(data)
+                if info:
+                    link.send(info)  # 在真正播出時才送，畫面自然跟聲音對齊
+            feed(write, lambda: pa.get_latency() / 1000, "（不含 Windows 音效輸出）")
 
-    def report_latency(pa) -> None:  # 播放 2 秒、緩衝穩定後再量
+    def feed(write, out_ms, note: str) -> None:
+        """把佇列裡的混音交給 write(聲音, 給視覺的資料)，直到結束。"""
+        first, silence = True, np.zeros((1920, 2), np.float32).tobytes()
+        while not stop.is_set():
+            if audio_q.empty():  # 生成跟不上，會斷音
+                dropouts[0] += 1
+            try:
+                mix, info = audio_q.get(timeout=0.5)
+            except queue.Empty:
+                continue
+            if paused.is_set():  # 暫停：樂團在背後照常生成、跟著拍子走，只是不出聲；GPU 不會降頻，繼續時馬上接得上
+                write(silence, None)
+                continue
+            write(mix.tobytes(), info)
+            if first:
+                first = False
+                threading.Timer(2.0, report_latency, args=(out_ms, note)).start()
+
+    def report_latency(out_ms, note: str) -> None:  # 播放 2 秒、緩衝穩定後再量
         if not stop.is_set():
-            print(f"[延遲] 按鍵到聽到約 {QUEUE_FRAMES * 40 + pa.get_latency() / 1000:.0f} ms "
-                  f"（不含 Windows 音效輸出）", flush=True)
+            print(f"[延遲] 按鍵到聽到約 {QUEUE_FRAMES * 40 + out_ms():.0f} ms{note}", flush=True)
 
     # ---- 開始；終端機按 Enter 或視覺視窗按 Q 結束 ----
     threads = [threading.Thread(target=generator), threading.Thread(target=player),
@@ -551,7 +599,12 @@ def main() -> None:
         faulthandler.dump_traceback(file=sys.stdout, all_threads=True)
         for t in threads:
             t.join()
+    audio_link.close()  # 播放執行緒停了才關 Windows 播放程式，不然它會以為斷線、改經 WSLg 播放
+    if win_audio:
+        win_audio.terminate()
     if gen_ms:
         print(f"生成每幀中位數 {np.median(gen_ms):.1f} ms、95% 在 {np.percentile(gen_ms, 95):.1f} ms 內、最慢 {max(gen_ms):.0f} ms"
               f"（預算 40 ms）", flush=True)
     print(f"斷音次數：{dropouts[0]}", flush=True)
+    if audio_link.connected.is_set():
+        print(f"Windows 播放端斷音：{audio_link.underruns}", flush=True)

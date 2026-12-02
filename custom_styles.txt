@@ -10,8 +10,11 @@ haunting dark ambient | memphis rap
 happy jazz song | neo soul
 city pop | neo soul
 cheerful smooth jazz | neo soul
-bright acoustic folk | neo soul
+bright acoustic folk | neo soul | keys=Rhodes; rhythm=電吉他; bass=Slap 貝斯; pad=弦樂; lead=口琴
 upbeat 70s funk | neo soul
 sunny bossa nova | neo soul
 Psychedelic Rock | neo soul
 jpop | neo soul | keys=Rhodes; rhythm=電吉他; bass=Slap 貝斯; pad=弦樂; lead=小號
+crunk | memphis rap | keys=合成器和弦; rhythm=悶音吉他; bass=808; pad=暗色弦樂; lead=音樂盒
+Reggae Funk | neo soul | keys=Wurlitzer; rhythm=電吉他; bass=Slap 貝斯; pad=木管; lead=鐵琴
+grimey | memphis rap | keys=Rhodes; rhythm=爵士吉他; bass=貝斯; pad=暗色弦樂; lead=不要

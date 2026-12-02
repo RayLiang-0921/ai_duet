@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 在 WSL2 中以 GPU 執行樂團（band_mrt2.py → band/ 套件），聲音經 WSLg 的 PulseAudio 送到 Windows 喇叭。
+# 在 WSL2 中以 GPU 執行樂團（band_mrt2.py → band/ 套件）；聲音由 Windows 端的播放程式送到喇叭，沒接上時改經 WSLg 的 PulseAudio。
 set -euo pipefail
 
 cd "$(dirname "$0")"

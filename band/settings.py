@@ -42,7 +42,7 @@ INSTRUMENTS = {  # 位置 → 風格 → [(顯示名稱, 提示詞, 音量)]；�
             "memphis rap": [("弦樂", "legato string ensemble", .108), ("暗色弦樂", "dark strings", .060), ("小提琴", "slow violins", .052),
                             ("風琴鋪底", "soft electric organ pad", .074)]},
     "lead": {"neo soul": [("鐘", "digital bell", .079), ("音樂盒", "music box", .129), ("鐵琴", "vibraphone", .152), ("長笛", "flute", .084)],
-             "memphis rap": [("音樂盒", "music box", .062), ("鐵琴", "vibraphone", .155)]},
+             "memphis rap": [("音樂盒", "music box", .062), ("鐵琴", "vibraphone", .155), ("口琴", "harmonica", .100)]},
 }
 CHOICES = {  # 觀眾新增風格時可以選的樂器 = 上面根據的風格的樂器池 ＋ 這裡（整晚試音通過的，reports/explore-2026-11-23.md）
     # 已經有的風格（neo soul、memphis rap、custom_styles.txt 裡沒寫樂器的）用上面的樂器池，由我們設定
@@ -54,7 +54,7 @@ CHOICES = {  # 觀眾新增風格時可以選的樂器 = 上面根據的風格�
                              ("Pick 貝斯", "picked electric bass", .154), ("大提琴撥奏", "pizzicato cello", .123)]},
     "pad": {"neo soul": [("木管", "woodwind ensemble", .071), ("教堂管風琴", "church organ", .102)],
             "memphis rap": [("木管", "woodwind ensemble", .061)]},
-    "lead": {"neo soul": [("小號", "trumpet", .095), ("陶笛", "ocarina", .167), ("Theremin", "theremin", .135)],
+    "lead": {"neo soul": [("小號", "trumpet", .095), ("陶笛", "ocarina", .167), ("Theremin", "theremin", .135), ("口琴", "harmonica", .100)],
              "memphis rap": [("陶笛", "ocarina", .175), ("Theremin", "theremin", .108)]},
 }
 INSTRUMENT_TYPES = {  # 選樂器畫面在名稱旁邊顯示的種類（Windows 的 tkinter 顯示成單色圖示）；新增樂器時也要加在這裡
@@ -64,7 +64,7 @@ INSTRUMENT_TYPES = {  # 選樂器畫面在名稱旁邊顯示的種類（Windows 
     "🎻": ("大提琴", "弦樂", "暗色弦樂", "小提琴", "大提琴撥奏"),  # 弦樂
     "🎺": ("小號",),  # 銅管
     "🎷": ("木管", "低音單簧管"),  # 木管
-    "🪈": ("長笛", "陶笛"),  # 笛
+    "🪈": ("長笛", "陶笛", "口琴"),  # 笛
     "🔔": ("鐘", "音樂盒", "鐵琴"),  # 鐘、敲擊
     "🥁": ("808",),  # 鼓手的 808
 }
@@ -82,6 +82,8 @@ VOICE_WORDS = ("song", "songs", "vocal", "vocals", "vocalist", "voice", "voices"
 # ===== 曲式 =====
 PHRASE_BARS = 4             # 風格與編制在每段（4 小節）的開頭變，不在半途變
 DROP_P, REJOIN_P = 0.3, 0.6  # 每段開頭：在場的樂器退出的機率、退出的樂器回來的機率（至少留 3 個）
+AUTO_SWAP = False           # True：休息回來或被監聽關掉時，換成樂器池裡的另一種樂器。False：一直用同一個樂器，
+                            # 被監聽關掉的位置休息到下一段開頭，再用同一個樂器回來（重新監聽）
 BLENDS = (0.25, 0.5, 0.75)  # 切換風格前的最後一小節，提示詞逐拍混合過去，接得比較順
 NEXT_CHORD = {  # 和弦進行自己走：每小節從上一個和弦的常見去處隨機挑一個（級數，0 = 主和弦）
     "minor": {0: [3, 5, 6, 2], 2: [5, 3, 0], 3: [4, 6, 0, 5], 4: [0, 5, 3], 5: [3, 6, 2, 0], 6: [0, 2, 5]},
@@ -103,3 +105,8 @@ QUEUE_FRAMES = 8            # 預先生成的幀數，太少會斷音、太多�
 CHORD_SETTLE = 0.08         # 第一個音按下後等多久再判斷和弦（和弦的音不會剛好同時按下）
 VISUAL_TCP = ("127.0.0.1", 47601)  # 視覺程式 vj_tk.py（Windows 端）連到這裡接收資料
 GROOVE_TCP = ("127.0.0.1", 47602)  # 鼓手 groove_server.py 聽這裡
+# 聲音由 Windows 端的播放程式（band_mrt2.py --audio-player）直接送到喇叭。經 WSLg 播放時延遲每分鐘多約 36 ms、
+# 約 25 分鐘後卡住（README「已知問題」）；Windows 端沒接上時才退回 WSLg
+AUDIO_TCP = ("127.0.0.1", 47603)
+AUDIO_AHEAD = 2             # 最多幾幀已送出、Windows 端還沒放進音效卡；樂團照 Windows 音效卡的速度生成，延遲不會越積越多
+WIN_AUDIO_LATENCY = 0.06    # Windows 音效輸出的緩衝（秒）：太小容易斷音，太大增加延遲

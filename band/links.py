@@ -8,7 +8,8 @@ import threading
 import time
 
 import test_mrt2 as tm
-from band.settings import MIDI_PORT, PIANO_PORT, PIANO_VELOCITY, PIANO_VOLUME, ROOT, VISUAL_TCP
+from band.settings import (AUDIO_AHEAD, AUDIO_TCP, MIDI_PORT, PIANO_PORT, PIANO_VELOCITY, PIANO_VOLUME, ROOT, VISUAL_TCP,
+                           WIN_AUDIO_LATENCY)
 
 
 class VisualLink:
@@ -71,6 +72,123 @@ class VisualLink:
                 except OSError:
                     self.clients.remove(c)
                     c.close()
+
+
+class AudioLink:
+    """（WSL 端）把樂團的聲音送給 Windows 端的播放程式（audio_player）。播放程式每把一幀放進音效卡就回一個位元組，
+    已送出、還沒回覆的超過 AUDIO_AHEAD 幀時 write() 會等：樂團照 Windows 音效卡的速度走，延遲不會像經 WSLg 時越積越多。
+    給視覺的那一幀資料等這一幀真的放進音效卡才送，畫面和聲音對齊。"""
+
+    def __init__(self, stop: threading.Event, played) -> None:
+        self.stop, self.played = stop, played  # played(info)：一幀放進音效卡時呼叫
+        self.conn: "socket.socket | None" = None
+        self.connected = threading.Event()
+        self.pending: list = []  # 已送出、還沒回覆的幀的視覺資料
+        self.underruns = 0  # Windows 端音效卡沒資料可播的次數（斷音）
+        threading.Thread(target=self._accept, daemon=True).start()
+
+    def _accept(self) -> None:
+        server = socket.socket()
+        server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        server.bind(AUDIO_TCP)
+        server.listen()
+        server.settimeout(0.5)
+        while not self.stop.is_set():
+            try:
+                conn, _ = server.accept()
+            except socket.timeout:
+                continue
+            conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            conn.settimeout(0.5)
+            self.conn = conn
+            self.connected.set()
+            break
+        server.close()
+
+    def write(self, data: bytes, info: "str | None") -> None:
+        """送一幀；Windows 端斷線或 5 秒沒回應時丟出 OSError（呼叫的人改用 WSLg 播放）。"""
+        self.conn.sendall(data)
+        self.pending.append(info)
+        waited = 0
+        while len(self.pending) > AUDIO_AHEAD and not self.stop.is_set():
+            try:
+                acks = self.conn.recv(16)
+            except socket.timeout:
+                waited += 1
+                if waited >= 10:
+                    raise TimeoutError("Windows 播放程式 5 秒沒有回應")
+                continue
+            if not acks:
+                raise ConnectionError("Windows 播放程式結束了")
+            for a in acks:
+                self.underruns += a == ord("u")
+                done = self.pending.pop(0)
+                if done:
+                    self.played(done)
+
+    def close(self) -> None:
+        if self.conn:
+            self.conn.close()
+
+
+def audio_player() -> None:
+    """（Windows 端）接收 WSL 樂團的聲音，用 Windows 的音效卡（WASAPI）播放。每幀放進音效卡後回一個位元組：
+    k = 正常、u = 這一幀之前音效卡沒資料可播（斷音）。"""
+    sys.stdout.reconfigure(encoding="utf-8")
+    try:
+        import numpy as np
+        import sounddevice as sd
+    except ImportError:
+        print("[播放] Windows venv 沒有 sounddevice（venv\\Scripts\\pip install sounddevice）；改經 WSLg 播放", flush=True)
+        return
+    sock = None
+    for _ in range(1800):  # 樂團載入模型約 1 分半，第一次編譯更久：最多等 15 分鐘
+        try:
+            sock = socket.create_connection(AUDIO_TCP, timeout=1)
+            break
+        except OSError:
+            time.sleep(0.5)
+    if sock is None:
+        print("[播放] 無法連到樂團", flush=True)
+        return
+    sock.settimeout(None)
+    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    buf = bytearray(tm.FRAME_BYTES)
+    view = memoryview(buf)
+
+    def receive() -> bool:  # 收滿一幀；樂團結束（連線關掉）回傳 False
+        n = 0
+        while n < len(buf):
+            r = sock.recv_into(view[n:])
+            if not r:
+                return False
+            n += r
+        return True
+
+    apis = [h["name"] for h in sd.query_hostapis()]
+    device, extra = None, None
+    if "Windows WASAPI" in apis:  # 預設的 MME 延遲大得多
+        d = sd.query_hostapis(apis.index("Windows WASAPI"))["default_output_device"]
+        if d >= 0:
+            device, extra = d, sd.WasapiSettings(auto_convert=True)  # 喇叭不是 48 kHz 時由 Windows 轉換
+    try:
+        if not receive():  # 第一幀來了才開音效卡，載入模型的時候不佔著
+            return
+        with sd.OutputStream(48000, channels=2, dtype="float32", device=device, latency=WIN_AUDIO_LATENCY,
+                             extra_settings=extra) as out:
+            print(f"[播放] 聲音由 Windows 播放：{sd.query_devices(out.device)['name']}，緩衝 {out.latency * 1000:.0f} ms", flush=True)
+            n = 0
+            while True:
+                under = out.write(np.frombuffer(buf, np.float32).reshape(-1, 2))
+                n += 1
+                sock.sendall(b"u" if under and n > 5 else b"k")  # 剛開始的幾幀音效卡還沒填滿，不算
+                if not receive():
+                    return
+    except OSError:  # 樂團結束時連線斷掉
+        return
+    except sd.PortAudioError as e:  # 音效卡打不開：關掉連線，樂團會改經 WSLg 播放
+        print(f"[播放] Windows 音效卡無法播放（{e}）", flush=True)
+        sock.close()
 
 
 class Human(tm.HumanNotes):

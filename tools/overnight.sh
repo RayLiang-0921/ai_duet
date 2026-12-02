@@ -9,7 +9,7 @@ export XLA_PYTHON_CLIENT_PREALLOCATE=false XLA_PYTHON_CLIENT_ALLOCATOR=platform 
 PULSE_LIB="$HOME/pulse_libs/root/usr/lib/x86_64-linux-gnu"
 export LD_LIBRARY_PATH="$PULSE_LIB:$PULSE_LIB/pulseaudio:${LD_LIBRARY_PATH:-}"
 
-if ss -ltn | grep -qE ":4760[0-2] "; then echo "樂團正在執行，請先結束它再跑整晚測試"; exit 1; fi
+if ss -ltn | grep -qE ":4760[0-3] "; then echo "樂團正在執行，請先結束它再跑整晚測試"; exit 1; fi
 mkdir -p reports
 touch reports/.overnight_running   # tools/power_guard.ps1 看到這個檔案才會繼續保護
 trap 'rm -f reports/.overnight_running' EXIT

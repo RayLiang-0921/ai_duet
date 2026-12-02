@@ -3,7 +3,7 @@
 假觀眾：開始前有時打一個新風格、在選樂器畫面隨機選樂器（NEW_STYLES，搖滾鼓組也會測到）；
 隨機彈和弦或單音、每 1–3 分鐘從選單換風格、偶爾靜音某個樂器、偶爾暫停。
 custom_styles.txt 測試前先備份、結束時還原（打的新風格不會留下來）。
-記錄：生成很慢的批次、監聽抓到的鼓聲 / 人聲（哪個風格的哪個樂器）、錯誤、記憶體，寫進 reports/soak-日期.md。
+記錄：每次播了幾分鐘的聲音、實際過了幾分鐘（兩者差很多 = 聲音卡住，斷音次數算不到）、生成很慢的批次、監聽抓到的鼓聲 / 人聲（哪個風格的哪個樂器）、錯誤、記憶體，寫進 reports/soak-日期.md。
 樂團當掉就記下錯誤、重開，繼續測。
 用法（WSL GPU 環境、沒有樂團在跑時）：python tools/soak.py 結束時間（例如 07:00）
 """
@@ -40,6 +40,7 @@ class Run:
 
     def __init__(self, log) -> None:
         self.lines, self.log = [], log
+        self.frames, self.first, self.last, self.paused = 0, 0.0, 0.0, 0.0  # 播出的幀數（視覺資料在播出時才送）、第一幀和最後一幀的時間、暫停的秒數
         self.proc = subprocess.Popen([sys.executable, "band_mrt2.py", "--no-visual"], cwd=ROOT, stdin=subprocess.DEVNULL,
                                      stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
         self.ready = threading.Event()
@@ -81,6 +82,10 @@ def play(run: Run, end: float, rng: random.Random, stats: collections.Counter) -
                     styles[:] = line[2:].decode().split("|")
                 elif line.startswith(b"o|"):
                     pickers.append(json.loads(line[2:].decode()))
+                elif line.startswith(b"f "):
+                    run.last = time.time()
+                    run.first = run.first or run.last
+                    run.frames += 1
             buf = buf.split(b"\n")[-1]
     threading.Thread(target=read_visual, daemon=True).start()
     send = lambda s, msg: s.sendall(msg.encode())
@@ -133,8 +138,10 @@ def play(run: Run, end: float, rng: random.Random, stats: collections.Counter) -
                 stats["靜音"] += 1
         elif r < 0.72:  # 暫停 5–15 秒
             send(vis, "p\n")
-            time.sleep(rng.uniform(5, 15))
+            t = rng.uniform(5, 15)
+            time.sleep(t)
             send(vis, "p\n")
+            run.paused += t
             stats["暫停"] += 1
         for k, t in list(unmute.items()):
             if time.time() > t:
@@ -210,8 +217,16 @@ def report(name, runs, stats, rss, t_start) -> None:
     kits = collections.Counter(l.split("鼓組：")[1] for l in lines if "🥁 鼓組：" in l)
     made = [l.split("✍ ")[1] for l in lines if "準備好了" in l]
     hours = (time.time() - t_start) / 3600
+    timing = []  # 每次：過了幾分鐘、播了幾分鐘
+    for i, r in enumerate(runs, 1):
+        if r.frames:
+            wall, played = r.last - r.first, r.frames * 0.04 + r.paused
+            timing.append(f"- 第 {i} 次：過了 {wall / 60:.1f} 分鐘，播了 {played / 60:.1f} 分鐘的聲音（差 {wall - played:.1f} 秒）")
+    out = [l for l in lines if l.startswith("[聲音]") or l.startswith("Windows 播放端斷音") or "改經 WSLg 播放" in l]
     md = [f"# 長時間測試 {datetime.date.today()}（{hours:.1f} 小時，樂團開了 {len(runs)} 次）", "",
           "## 假觀眾做了什麼", "", "、".join(f"{k} {v} 次" for k, v in stats.items()) or "（沒有）", "",
+          "## 聲音有沒有卡住（過了幾分鐘 vs 播了幾分鐘，差超過幾秒 = 卡住過）", "", *(timing or ["（沒量到）"]),
+          *[f"- {l}" for l in out], "",
           "## 穩定性", "", *[f"- {l}" for l in speed + drops],
           f"- 生成很慢的批次：{len(slow)} 次" + (f"（第一次：{slow[0]}）" if slow else ""),
           f"- 錯誤：{len(errors)} 行" + "".join(f"\n  - `{e}`" for e in errors[:20]),
